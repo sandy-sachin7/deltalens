@@ -43,9 +43,19 @@ pub fn execute(
     let limit = last.unwrap_or(20);
     let has_filters = since_ts.is_some() || operations.is_some() || user.is_some();
 
-    // When any filter is active, read all commits and apply filters BEFORE taking `--last N`.
+    let filter = LineageFilter {
+        since_timestamp: since_ts,
+        until_timestamp: None,
+        operations,
+        user,
+    };
+
+    // When any filter is active, scan backward from HEAD in batches instead of reading v0..HEAD.
     let (entries, warnings) = if has_filters {
-        reader.read_all_with_warnings()?
+        reader.read_backward_filtered(since_ts, Some(limit), |entry| {
+            let traced = LineageTracer::trace(std::slice::from_ref(entry));
+            !filter.apply(&traced).is_empty()
+        })?
     } else {
         reader.read_last_with_warnings(limit)?
     };
@@ -64,13 +74,6 @@ pub fn execute(
 
     let num_actions: usize = entries.iter().map(|c| c.actions.len()).sum();
     let lineage_entries = LineageTracer::trace(&entries);
-
-    let filter = LineageFilter {
-        since_timestamp: since_ts,
-        until_timestamp: None,
-        operations,
-        user,
-    };
 
     let mut filtered_entries: Vec<_> = filter
         .apply(&lineage_entries)

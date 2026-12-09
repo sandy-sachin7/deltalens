@@ -1,5 +1,5 @@
 use crate::core::model::action::{Action, ProtocolAction};
-use crate::core::parser::checkpoint::{parse_parquet_checkpoint, LastCheckpoint};
+use crate::core::parser::checkpoint::{parse_parquet_checkpoint_bytes, LastCheckpoint};
 use crate::core::parser::commit::{CommitParser, ParseWarning};
 use crate::core::storage::StorageBackend;
 use crate::error::DeltaLensError;
@@ -498,6 +498,135 @@ impl DeltaLogReader {
         Ok(entries)
     }
 
+    /// Scan commits backward from HEAD in batches of 32, stopping early once
+    /// `max_matches` matching commits are found OR once a batch falls older than
+    /// `since_ms - 24h` (clock-skew safety margin for non-monotonic Delta timestamps).
+    /// Avoids downloading v0..HEAD history for filtered `lineage` and `audit` queries.
+    pub fn read_backward_filtered<F>(
+        &self,
+        since_ms: Option<i64>,
+        max_matches: Option<usize>,
+        mut matches_commit: F,
+    ) -> Result<(Vec<CommitEntry>, Vec<ParseWarning>), DeltaLensError>
+    where
+        F: FnMut(&CommitEntry) -> bool,
+    {
+        const BATCH_SIZE: usize = 32;
+        const SKEW_MARGIN_MS: i64 = 24 * 60 * 60 * 1000;
+
+        let inv = self.inventory()?;
+        let mut records: BTreeMap<u64, String> = inv
+            .commits
+            .iter()
+            .map(|(&version, path)| (version, path.clone()))
+            .collect();
+
+        let mut max_compacted_end: Option<u64> = None;
+        for compaction in &inv.compactions {
+            if max_compacted_end.is_some_and(|max_end| compaction.end_version <= max_end) {
+                continue;
+            }
+            max_compacted_end = Some(compaction.end_version);
+            if let Some(uncovered_v) = highest_uncovered_version(
+                &inv.commits,
+                compaction.start_version,
+                compaction.end_version,
+            ) {
+                records
+                    .entry(uncovered_v)
+                    .or_insert_with(|| compaction.path.clone());
+            }
+        }
+
+        if records.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let ordered: Vec<(u64, String)> = records.into_iter().collect();
+        let mut collected_batches: Vec<Vec<CommitEntry>> = Vec::new();
+        let mut all_warnings: Vec<ParseWarning> = Vec::new();
+        let mut matched_count = 0usize;
+        let mut earliest_scanned_v: Option<u64> = None;
+        let mut saw_protocol = false;
+
+        for batch_files in ordered.rchunks(BATCH_SIZE) {
+            let (entries, warnings) = self.load_and_parse_commits(batch_files)?;
+            all_warnings.extend(warnings);
+            if let Some(first) = entries.first() {
+                earliest_scanned_v = Some(first.version);
+            }
+
+            let mut any_within_since = false;
+            let mut any_timestamp = false;
+            for entry in entries.iter().rev() {
+                if entry
+                    .actions
+                    .iter()
+                    .any(|a| matches!(a, Action::Protocol(_)))
+                {
+                    saw_protocol = true;
+                }
+                if matches_commit(entry) {
+                    matched_count += 1;
+                }
+                if let Some(since) = since_ms {
+                    // Prioritize CommitInfo.timestamp; fall back to max action timestamp
+                    // so older Add.modificationTime (e.g. CLONE/RESTORE) never triggers early stop.
+                    let ts = entry
+                        .actions
+                        .iter()
+                        .find_map(|a| match a {
+                            Action::CommitInfo(ci) if ci.timestamp > 0 => Some(ci.timestamp),
+                            _ => None,
+                        })
+                        .or_else(|| {
+                            entry
+                                .actions
+                                .iter()
+                                .filter_map(|a| match a {
+                                    Action::Add(add) if add.modification_time > 0 => {
+                                        Some(add.modification_time)
+                                    }
+                                    Action::Remove(rem) => {
+                                        rem.deletion_timestamp.filter(|&t| t > 0)
+                                    }
+                                    Action::MetaData(md) => md.created_time.filter(|&t| t > 0),
+                                    _ => None,
+                                })
+                                .max()
+                        });
+                    if let Some(t) = ts {
+                        any_timestamp = true;
+                        if t >= since.saturating_sub(SKEW_MARGIN_MS) {
+                            any_within_since = true;
+                        }
+                    }
+                }
+            }
+
+            collected_batches.push(entries);
+
+            if max_matches.is_some_and(|m| matched_count >= m) {
+                break;
+            }
+            if since_ms.is_some() && any_timestamp && !any_within_since {
+                break;
+            }
+        }
+
+        collected_batches.reverse();
+        let entries: Vec<CommitEntry> = collected_batches.into_iter().flatten().collect();
+        validate_effective_protocol(&[], &entries)?;
+        if !saw_protocol {
+            if let Some(first_v) = earliest_scanned_v {
+                if first_v > 0 {
+                    self.validate_prior_protocol(inv, first_v)?;
+                }
+            }
+        }
+        Ok((entries, all_warnings))
+    }
+
     /// Read only the latest N unique commit or compaction records with parse warnings.
     /// Individual `.json` commits always take precedence over `.compacted.json` files for
     /// versions they cover; a compaction is included only if it covers at least one version
@@ -803,15 +932,20 @@ impl DeltaLogReader {
             .collect::<Result<Vec<_>, _>>()?;
 
         if !sidecar_paths.is_empty() {
-            let sidecar_blobs = self.storage.read_many(&sidecar_paths)?;
-            files_read += sidecar_blobs.len();
-            let parsed_sidecars: Result<Vec<_>, DeltaLensError> = sidecar_blobs
-                .par_iter()
-                .map(|(path, bytes)| parse_parquet_checkpoint(bytes, path))
-                .collect();
-            for pr in parsed_sidecars? {
-                actions.extend(pr.actions);
-                warnings.extend(pr.warnings);
+            // Stream sidecars in bounded batches of 8 to prevent peak RAM amplification.
+            for batch in sidecar_paths.chunks(8) {
+                let sidecar_blobs = self.storage.read_many(batch)?;
+                files_read += sidecar_blobs.len();
+                let parsed_sidecars: Result<Vec<_>, DeltaLensError> = sidecar_blobs
+                    .into_par_iter()
+                    .map(|(path, bytes)| {
+                        parse_parquet_checkpoint_bytes(bytes::Bytes::from(bytes), &path)
+                    })
+                    .collect();
+                for pr in parsed_sidecars? {
+                    actions.extend(pr.actions);
+                    warnings.extend(pr.warnings);
+                }
             }
         }
 
@@ -830,20 +964,25 @@ impl DeltaLogReader {
             CheckpointKind::ClassicParquet(path) | CheckpointKind::V2Parquet(path) => {
                 let bytes = self.storage.read(path)?;
                 files_read += 1;
-                let parsed = parse_parquet_checkpoint(&bytes, path)?;
+                let parsed = parse_parquet_checkpoint_bytes(bytes::Bytes::from(bytes), path)?;
                 actions.extend(parsed.actions);
                 warnings.extend(parsed.warnings);
             }
             CheckpointKind::MultiPartParquet { parts, .. } => {
-                let raw = self.storage.read_many(parts)?;
-                files_read += raw.len();
-                let parsed_results: Result<Vec<_>, DeltaLensError> = raw
-                    .par_iter()
-                    .map(|(path, bytes)| parse_parquet_checkpoint(bytes, path))
-                    .collect();
-                for pr in parsed_results? {
-                    actions.extend(pr.actions);
-                    warnings.extend(pr.warnings);
+                // Stream multi-part checkpoint files in bounded batches of 8 (zero-copy Bytes).
+                for batch in parts.chunks(8) {
+                    let raw = self.storage.read_many(batch)?;
+                    files_read += raw.len();
+                    let parsed_results: Result<Vec<_>, DeltaLensError> = raw
+                        .into_par_iter()
+                        .map(|(path, bytes)| {
+                            parse_parquet_checkpoint_bytes(bytes::Bytes::from(bytes), &path)
+                        })
+                        .collect();
+                    for pr in parsed_results? {
+                        actions.extend(pr.actions);
+                        warnings.extend(pr.warnings);
+                    }
                 }
             }
             CheckpointKind::V2Json(path) => {
@@ -2025,5 +2164,50 @@ mod tests {
         assert_eq!(diff_after.len(), 3); // 12, 13, 14
         assert_eq!(list_calls.load(Ordering::SeqCst), 0);
         assert_eq!(offset_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_read_backward_filtered_stops_early_on_large_history() {
+        let dir = TempDir::new().unwrap();
+        let log_dir = dir.path().join("_delta_log");
+        std::fs::create_dir_all(&log_dir).unwrap();
+
+        let base_ts: i64 = 1_700_000_000_000;
+        let day_ms: i64 = 24 * 60 * 60 * 1000;
+        make_commit(
+            &log_dir,
+            0,
+            r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}
+{"metaData":{"id":"t","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[]}","partitionColumns":[],"configuration":{}}}"#,
+        );
+        for v in 1..=80 {
+            make_commit(
+                &log_dir,
+                v,
+                &format!(
+                    r#"{{"commitInfo":{{"timestamp":{},"operation":"WRITE","operationParameters":{{}}}}}}"#,
+                    base_ts + (v as i64) * day_ms
+                ),
+            );
+        }
+
+        let root = dir.path().to_str().unwrap();
+        let reader =
+            DeltaLogReader::new(Box::new(LocalStorage::new(root.to_string())), root).unwrap();
+
+        // Requesting only last 5 matches should stop after 1 batch (32 commits), NOT read all 81!
+        let (entries, _) = reader
+            .read_backward_filtered(None, Some(5), |_| true)
+            .unwrap();
+        assert_eq!(entries.len(), 32);
+        assert_eq!(entries.first().unwrap().version, 49);
+        assert_eq!(entries.last().unwrap().version, 80);
+
+        // Requesting since day 75 scans batch 1 (49..=80, containing day 75+) and batch 2
+        // (17..=48, all < day 74), then stops early without reading commits 0..=16.
+        let (since_entries, _) = reader
+            .read_backward_filtered(Some(base_ts + 75 * day_ms), None, |_| true)
+            .unwrap();
+        assert_eq!(since_entries.len(), 64);
     }
 }

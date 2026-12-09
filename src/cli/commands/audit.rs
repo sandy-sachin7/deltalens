@@ -54,7 +54,11 @@ pub fn execute(
     let (storage, root) = storage_for(path_str)?;
     let reader = DeltaLogReader::new(storage, &root)?;
     let max_v = reader.current_version()?;
-    let (entries, warnings) = reader.read_all_with_warnings()?;
+    let (entries, warnings) = if since_ts.is_some() {
+        reader.read_backward_filtered(since_ts, None, |_| true)?
+    } else {
+        reader.read_all_with_warnings()?
+    };
 
     if opts.verbose {
         eprintln!(

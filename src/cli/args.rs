@@ -43,6 +43,18 @@ pub enum Commands {
         #[arg(long)]
         as_of: Option<String>,
 
+        /// Small-file size threshold in MiB (default: 32)
+        #[arg(long)]
+        small_file_mb: Option<u64>,
+
+        /// Maximum allowed small-file percentage before flagging an issue (default: 20.0)
+        #[arg(long)]
+        max_small_file_pct: Option<f64>,
+
+        /// Maximum allowed file-size skew score in [0, 1] before flagging an issue (default: 0.5)
+        #[arg(long)]
+        max_skew: Option<f64>,
+
         /// Exit with status code 2 if any table health issues are detected (CI gate)
         #[arg(long)]
         fail_on_issues: bool,

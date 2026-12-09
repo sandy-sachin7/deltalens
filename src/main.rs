@@ -23,6 +23,9 @@ fn main() {
             path,
             version,
             as_of,
+            small_file_mb,
+            max_small_file_pct,
+            max_skew,
             fail_on_issues,
         } => {
             let recorder = MetricsRecorder::new("inspect");
@@ -30,6 +33,11 @@ fn main() {
                 path,
                 *version,
                 as_of.as_deref(),
+                deltalens::cli::commands::inspect::InspectOverrides {
+                    small_file_mb: *small_file_mb,
+                    max_small_file_pct: *max_small_file_pct,
+                    max_skew: *max_skew,
+                },
                 *fail_on_issues,
                 opts,
             );

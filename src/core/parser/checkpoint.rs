@@ -39,18 +39,18 @@ impl LastCheckpoint {
     }
 }
 
-/// Parse a Delta Lake Parquet checkpoint or sidecar file into typed `Action` values.
-pub fn parse_parquet_checkpoint(
-    data: &[u8],
+/// Parse a Delta Lake Parquet checkpoint or sidecar file from an owned `Bytes`
+/// buffer with zero extra buffer copy.
+pub fn parse_parquet_checkpoint_bytes(
+    data: Bytes,
     path_str: &str,
 ) -> Result<ParseResult, DeltaLensError> {
-    let builder =
-        ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(data)).map_err(|e| {
-            DeltaLensError::Checkpoint(format!(
-                "Failed to open Parquet checkpoint '{}': {}",
-                path_str, e
-            ))
-        })?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(data).map_err(|e| {
+        DeltaLensError::Checkpoint(format!(
+            "Failed to open Parquet checkpoint '{}': {}",
+            path_str, e
+        ))
+    })?;
 
     let reader = builder.build().map_err(|e| {
         DeltaLensError::Checkpoint(format!(
@@ -73,6 +73,14 @@ pub fn parse_parquet_checkpoint(
     }
 
     Ok(ParseResult { actions, warnings })
+}
+
+/// Parse a Delta Lake Parquet checkpoint or sidecar file into typed `Action` values.
+pub fn parse_parquet_checkpoint(
+    data: &[u8],
+    path_str: &str,
+) -> Result<ParseResult, DeltaLensError> {
+    parse_parquet_checkpoint_bytes(Bytes::copy_from_slice(data), path_str)
 }
 
 fn extract_actions_from_batch(
@@ -306,15 +314,66 @@ fn extract_dv(s: &StructArray, row: usize) -> Option<DeletionVectorDescriptor> {
     })
 }
 
+fn arrow_value_to_json(arr: &dyn Array, row: usize) -> Option<serde_json::Value> {
+    if arr.is_null(row) {
+        return None;
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<Int64Array>() {
+        return Some(serde_json::Value::from(a.value(row)));
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<Int32Array>() {
+        return Some(serde_json::Value::from(a.value(row)));
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<arrow_array::Int16Array>() {
+        return Some(serde_json::Value::from(a.value(row)));
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<arrow_array::Int8Array>() {
+        return Some(serde_json::Value::from(a.value(row)));
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<arrow_array::Float64Array>() {
+        return serde_json::Number::from_f64(a.value(row)).map(serde_json::Value::Number);
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<arrow_array::Float32Array>() {
+        return serde_json::Number::from_f64(f64::from(a.value(row)))
+            .map(serde_json::Value::Number);
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<BooleanArray>() {
+        return Some(serde_json::Value::from(a.value(row)));
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<StringArray>() {
+        return Some(serde_json::Value::from(a.value(row)));
+    }
+    if let Some(a) = arr.as_any().downcast_ref::<LargeStringArray>() {
+        return Some(serde_json::Value::from(a.value(row)));
+    }
+    if let Some(s) = arr.as_any().downcast_ref::<StructArray>() {
+        let mut obj = serde_json::Map::new();
+        for (field, col) in s.fields().iter().zip(s.columns().iter()) {
+            if let Some(val) = arrow_value_to_json(col.as_ref(), row) {
+                obj.insert(field.name().clone(), val);
+            }
+        }
+        return Some(serde_json::Value::Object(obj));
+    }
+    None
+}
+
+fn extract_stats_parsed_json(s: &StructArray, row: usize) -> Option<String> {
+    let col = s.column_by_name("stats_parsed")?;
+    let val = arrow_value_to_json(col.as_ref(), row)?;
+    serde_json::to_string(&val).ok()
+}
+
 fn extract_add(s: &StructArray, row: usize) -> Option<AddAction> {
     let path = get_string(s, "path", row)?;
+    let stats = get_string(s, "stats", row).or_else(|| extract_stats_parsed_json(s, row));
     Some(AddAction {
         path,
         size: get_i64(s, "size", row).unwrap_or(0),
         modification_time: get_i64(s, "modificationTime", row).unwrap_or(0),
         data_change: get_bool(s, "dataChange", row).unwrap_or(false),
         partition_values: get_string_map(s, "partitionValues", row).unwrap_or_default(),
-        stats: get_string(s, "stats", row),
+        stats,
         tags: get_string_map(s, "tags", row),
         deletion_vector: extract_dv(s, row),
     })

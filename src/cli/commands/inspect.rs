@@ -25,14 +25,40 @@ pub fn parse_as_of_ms(raw: &str) -> Result<i64, DeltaLensError> {
     )))
 }
 
+use crate::core::config::DeltalensConfig;
+use crate::core::model::stats::HealthThresholds;
+
+#[derive(Debug, Clone, Default)]
+pub struct InspectOverrides {
+    pub small_file_mb: Option<u64>,
+    pub max_small_file_pct: Option<f64>,
+    pub max_skew: Option<f64>,
+}
+
 pub fn execute(
     path_str: &str,
     version: Option<u64>,
     as_of: Option<&str>,
+    overrides: InspectOverrides,
     fail_on_issues: bool,
     opts: OutputOpts,
 ) -> Result<CommandOutcome, DeltaLensError> {
     let as_of_ms = as_of.map(parse_as_of_ms).transpose()?;
+    let mut thresholds: HealthThresholds = DeltalensConfig::load().thresholds;
+    if let Some(mb) = overrides.small_file_mb {
+        thresholds.small_file_threshold_mb = mb;
+    }
+    if let Some(pct) = overrides.max_small_file_pct {
+        thresholds.max_small_file_pct = pct;
+    }
+    if let Some(skew) = overrides.max_skew {
+        thresholds.max_skew_score = skew;
+    }
+    let small_file_bytes = thresholds
+        .small_file_threshold_mb
+        .saturating_mul(1024 * 1024)
+        .min(i64::MAX as u64) as i64;
+
     let (storage, root) = storage_for(path_str)?;
     let reader = DeltaLogReader::new(storage, &root)?;
     let snapshot = reader.read_snapshot_log(version)?;
@@ -57,20 +83,22 @@ pub fn execute(
             .iter()
             .map(|c| c.actions.len())
             .sum::<usize>();
-    let stats = HealthAnalyzer::analyze_snapshot_at(&snapshot, as_of_ms);
+    let stats =
+        HealthAnalyzer::analyze_snapshot_with_options(&snapshot, as_of_ms, small_file_bytes);
 
     if opts.json {
         render_json(&stats)?;
     } else {
         let renderer = TableRenderer::new(opts.plain, opts.no_header);
-        renderer.render_inspect(path_str, &stats)?;
+        renderer.render_inspect_with_thresholds(path_str, &stats, &thresholds)?;
     }
 
-    let exit_code = if fail_on_issues && !stats.health_issues().is_empty() {
-        2
-    } else {
-        0
-    };
+    let exit_code =
+        if fail_on_issues && !stats.health_issues_with_thresholds(&thresholds).is_empty() {
+            2
+        } else {
+            0
+        };
 
     Ok(CommandOutcome {
         num_commits: snapshot.files_read,

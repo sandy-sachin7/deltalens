@@ -1,9 +1,13 @@
+use crate::core::model::stats::HealthThresholds;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DeltalensConfig {
+    #[serde(default)]
     pub telemetry: bool,
+    #[serde(default)]
+    pub thresholds: HealthThresholds,
 }
 
 impl DeltalensConfig {

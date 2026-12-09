@@ -191,7 +191,22 @@ impl TableRenderer {
 
     pub fn render_inspect(&self, path: &str, stats: &TableStats) -> io::Result<()> {
         let mut stdout = io::stdout().lock();
-        self.render_inspect_to(&mut stdout, path, stats)
+        self.render_inspect_to_with_thresholds(
+            &mut stdout,
+            path,
+            stats,
+            &crate::core::model::stats::HealthThresholds::default(),
+        )
+    }
+
+    pub fn render_inspect_with_thresholds(
+        &self,
+        path: &str,
+        stats: &TableStats,
+        thresholds: &crate::core::model::stats::HealthThresholds,
+    ) -> io::Result<()> {
+        let mut stdout = io::stdout().lock();
+        self.render_inspect_to_with_thresholds(&mut stdout, path, stats, thresholds)
     }
 
     pub fn render_inspect_to<W: Write>(
@@ -199,6 +214,21 @@ impl TableRenderer {
         w: &mut W,
         path: &str,
         stats: &TableStats,
+    ) -> io::Result<()> {
+        self.render_inspect_to_with_thresholds(
+            w,
+            path,
+            stats,
+            &crate::core::model::stats::HealthThresholds::default(),
+        )
+    }
+
+    pub fn render_inspect_to_with_thresholds<W: Write>(
+        &self,
+        w: &mut W,
+        path: &str,
+        stats: &TableStats,
+        thresholds: &crate::core::model::stats::HealthThresholds,
     ) -> io::Result<()> {
         let mut table = self.make_table();
 
@@ -415,7 +445,7 @@ impl TableRenderer {
 
         writeln!(w, "{table}")?;
 
-        let issues = stats.health_issues();
+        let issues = stats.health_issues_with_thresholds(thresholds);
         if !issues.is_empty() {
             let prefix = if self.plain { "WARN: " } else { "⚠ " };
             let noun = if issues.len() == 1 { "issue" } else { "issues" };

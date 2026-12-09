@@ -18,8 +18,18 @@ impl HealthAnalyzer {
     /// Full table inspection from a checkpoint-aware `SnapshotLog`, evaluating
     /// tombstone expiration against `as_of_ms` (epoch milliseconds) or `Utc::now()`.
     pub fn analyze_snapshot_at(snapshot: &SnapshotLog, as_of_ms: Option<i64>) -> TableStats {
+        Self::analyze_snapshot_with_options(snapshot, as_of_ms, 32 * 1024 * 1024)
+    }
+
+    /// Full table inspection with configurable tombstone reference timestamp and
+    /// small-file size threshold (in bytes).
+    pub fn analyze_snapshot_with_options(
+        snapshot: &SnapshotLog,
+        as_of_ms: Option<i64>,
+        small_file_threshold_bytes: i64,
+    ) -> TableStats {
         let state = TableState::from_snapshot(snapshot);
-        let health = Self::compute_health(&state);
+        let health = Self::compute_health(&state, small_file_threshold_bytes);
         let created_timestamp = Self::find_created_ts(&state, &snapshot.commits);
         let last_modified_timestamp = Self::find_last_modified_ts(&state, &snapshot.commits);
         let retention_ms = state.deleted_file_retention_ms();
@@ -110,7 +120,7 @@ impl HealthAnalyzer {
         Self::analyze_snapshot(&snapshot)
     }
 
-    fn compute_health(state: &TableState) -> TableHealth {
+    fn compute_health(state: &TableState, small_file_threshold: i64) -> TableHealth {
         let sizes: Vec<i64> = state.active_files.values().map(|a| a.size).collect();
         let total_files = sizes.len();
         let total_size: i64 = sizes
@@ -127,7 +137,6 @@ impl HealthAnalyzer {
             0
         };
 
-        let small_file_threshold: i64 = 32 * 1024 * 1024; // 32 MB
         let small_file_count = sizes.iter().filter(|&&s| s < small_file_threshold).count();
         let small_file_pct = if total_files > 0 {
             small_file_count as f64 / total_files as f64 * 100.0

@@ -109,27 +109,96 @@ pub struct TableStats {
     pub warnings: Vec<String>,
 }
 
+/// Configurable thresholds for table health evaluation and CI gating.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthThresholds {
+    /// Files smaller than this (in MiB) count as small files (default: 32).
+    #[serde(default = "default_small_file_mb")]
+    pub small_file_threshold_mb: u64,
+    /// Maximum allowed small-file percentage before flagging an issue (default: 20.0).
+    #[serde(default = "default_max_small_file_pct")]
+    pub max_small_file_pct: f64,
+    /// Maximum allowed normalized file-size skew score in [0, 1] (default: 0.5).
+    #[serde(default = "default_max_skew_score")]
+    pub max_skew_score: f64,
+    /// Versions without VACUUM/OPTIMIZE before flagging an issue (default: 100).
+    #[serde(default = "default_max_unmaintained_versions")]
+    pub max_unmaintained_versions: u64,
+    /// Expired tombstone count threshold paired with `max_expired_tombstone_mib` (default: 1000).
+    #[serde(default = "default_max_expired_tombstones")]
+    pub max_expired_tombstones: usize,
+    /// Expired tombstone reclaimable size threshold in MiB (default: 1024).
+    #[serde(default = "default_max_expired_tombstone_mib")]
+    pub max_expired_tombstone_mib: u64,
+}
+
+fn default_small_file_mb() -> u64 {
+    32
+}
+fn default_max_small_file_pct() -> f64 {
+    20.0
+}
+fn default_max_skew_score() -> f64 {
+    0.5
+}
+fn default_max_unmaintained_versions() -> u64 {
+    100
+}
+fn default_max_expired_tombstones() -> usize {
+    1000
+}
+fn default_max_expired_tombstone_mib() -> u64 {
+    1024
+}
+
+impl Default for HealthThresholds {
+    fn default() -> Self {
+        Self {
+            small_file_threshold_mb: default_small_file_mb(),
+            max_small_file_pct: default_max_small_file_pct(),
+            max_skew_score: default_max_skew_score(),
+            max_unmaintained_versions: default_max_unmaintained_versions(),
+            max_expired_tombstones: default_max_expired_tombstones(),
+            max_expired_tombstone_mib: default_max_expired_tombstone_mib(),
+        }
+    }
+}
+
 impl TableStats {
-    /// Single source of truth for actionable health issues (shared by renderer & `--fail-on-issues`).
+    /// Single source of truth for actionable health issues using default thresholds.
     pub fn health_issues(&self) -> Vec<String> {
+        self.health_issues_with_thresholds(&HealthThresholds::default())
+    }
+
+    /// Evaluate actionable health issues against custom `HealthThresholds`.
+    pub fn health_issues_with_thresholds(&self, thresholds: &HealthThresholds) -> Vec<String> {
         let mut issues = Vec::new();
-        if self.health.skew_score > 0.5 {
+        if self.health.skew_score > thresholds.max_skew_score {
             issues.push(format!(
                 "High file size skew ({:.2} / 1.0)",
                 self.health.skew_score
             ));
         }
         // Suppress small-file warning on single-file (or empty) tables.
-        if self.health.total_files > 1 && self.health.small_file_pct > 20.0 {
+        if self.health.total_files > 1 && self.health.small_file_pct > thresholds.max_small_file_pct
+        {
             issues.push(format!(
-                "High small-file ratio: {} of {} files ({:.1}%) are < 32 MB",
-                self.health.small_file_count, self.health.total_files, self.health.small_file_pct
+                "High small-file ratio: {} of {} files ({:.1}%) are < {} MB",
+                self.health.small_file_count,
+                self.health.total_files,
+                self.health.small_file_pct,
+                thresholds.small_file_threshold_mb
             ));
         }
-        if self.maintenance.last_vacuum_version.is_none() && self.current_version > 100 {
+        if self.maintenance.last_vacuum_version.is_none()
+            && self.current_version > thresholds.max_unmaintained_versions
+        {
             match self.maintenance.last_checkpoint_version {
                 None => {
-                    issues.push("No completed VACUUM found across >100 versions".to_string());
+                    issues.push(format!(
+                        "No completed VACUUM found across >{} versions",
+                        thresholds.max_unmaintained_versions
+                    ));
                 }
                 Some(ckpt_v) => {
                     if self.tombstones.expired_tombstones > 0 {
@@ -141,17 +210,29 @@ impl TableStats {
                 }
             }
         }
-        if self.maintenance.last_optimize_version.is_none() && self.current_version > 100 {
-            let uninspected_horizon = self
-                .maintenance
-                .last_checkpoint_version
-                .is_some_and(|ckpt_v| self.current_version.saturating_sub(ckpt_v) <= 100);
+        if self.maintenance.last_optimize_version.is_none()
+            && self.current_version > thresholds.max_unmaintained_versions
+        {
+            let uninspected_horizon =
+                self.maintenance
+                    .last_checkpoint_version
+                    .is_some_and(|ckpt_v| {
+                        self.current_version.saturating_sub(ckpt_v)
+                            <= thresholds.max_unmaintained_versions
+                    });
             if !uninspected_horizon {
-                issues.push("No OPTIMIZE found across >100 versions".to_string());
+                issues.push(format!(
+                    "No OPTIMIZE found across >{} versions",
+                    thresholds.max_unmaintained_versions
+                ));
             }
         }
-        if self.tombstones.expired_tombstones > 1000
-            && self.tombstones.expired_reclaimable_bytes > 1024 * 1024 * 1024
+        let expired_byte_cap = thresholds
+            .max_expired_tombstone_mib
+            .saturating_mul(1024 * 1024)
+            .min(i64::MAX as u64) as i64;
+        if self.tombstones.expired_tombstones > thresholds.max_expired_tombstones
+            && self.tombstones.expired_reclaimable_bytes > expired_byte_cap
         {
             issues.push(format!(
                 "Large expired tombstone backlog ({} tombstones exceeding retention)",
