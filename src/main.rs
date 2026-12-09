@@ -22,11 +22,17 @@ fn main() {
         Commands::Inspect {
             path,
             version,
+            as_of,
             fail_on_issues,
         } => {
             let recorder = MetricsRecorder::new("inspect");
-            let r =
-                deltalens::cli::commands::inspect::execute(path, *version, *fail_on_issues, opts);
+            let r = deltalens::cli::commands::inspect::execute(
+                path,
+                *version,
+                as_of.as_deref(),
+                *fail_on_issues,
+                opts,
+            );
             record_if_enabled(telemetry_enabled, &recorder, &r, &app_version);
             (Some("inspect"), r)
         }

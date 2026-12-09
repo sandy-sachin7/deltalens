@@ -39,6 +39,10 @@ pub enum Commands {
         #[arg(long)]
         version: Option<u64>,
 
+        /// Reference timestamp for tombstone expiration checks (YYYY-MM-DD, RFC3339, or epoch ms; default: now)
+        #[arg(long)]
+        as_of: Option<String>,
+
         /// Exit with status code 2 if any table health issues are detected (CI gate)
         #[arg(long)]
         fail_on_issues: bool,

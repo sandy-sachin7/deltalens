@@ -9,23 +9,22 @@ use std::collections::BTreeMap;
 pub struct HealthAnalyzer;
 
 impl HealthAnalyzer {
-    /// Full table inspection from a checkpoint-aware `SnapshotLog`.
+    /// Full table inspection from a checkpoint-aware `SnapshotLog`, evaluating
+    /// tombstone expiration against wall-clock `Utc::now()`.
     pub fn analyze_snapshot(snapshot: &SnapshotLog) -> TableStats {
+        Self::analyze_snapshot_at(snapshot, None)
+    }
+
+    /// Full table inspection from a checkpoint-aware `SnapshotLog`, evaluating
+    /// tombstone expiration against `as_of_ms` (epoch milliseconds) or `Utc::now()`.
+    pub fn analyze_snapshot_at(snapshot: &SnapshotLog, as_of_ms: Option<i64>) -> TableStats {
         let state = TableState::from_snapshot(snapshot);
         let health = Self::compute_health(&state);
         let created_timestamp = Self::find_created_ts(&state, &snapshot.commits);
         let last_modified_timestamp = Self::find_last_modified_ts(&state, &snapshot.commits);
         let retention_ms = state.deleted_file_retention_ms();
-        let newest_tombstone_ts = state
-            .active_tombstones
-            .values()
-            .filter_map(|r| r.deletion_timestamp)
-            .filter(|&t| t > 0)
-            .max();
-        let reference_ts = last_modified_timestamp
-            .map(|ts| ts.max(newest_tombstone_ts.unwrap_or(ts)))
-            .or_else(|| Some(chrono::Utc::now().timestamp_millis()));
-        let tombstones = state.tombstone_info_with_retention(retention_ms, reference_ts);
+        let reference_ts = as_of_ms.unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+        let tombstones = state.tombstone_info_with_retention(retention_ms, Some(reference_ts));
         let mut maintenance = Self::compute_maintenance(&snapshot.commits);
         maintenance.last_checkpoint_version = snapshot.checkpoint_version;
         maintenance.clustering_columns = state.clustering_columns();
@@ -646,7 +645,7 @@ mod tests {
 
         // 1. Checkpointed v151 table with NO tombstones and NO post-checkpoint VACUUM/OPTIMIZE:
         //    must NOT falsely trigger `--fail-on-issues`!
-        let clean = HealthAnalyzer::analyze_snapshot(&make_snapshot(None, None));
+        let clean = HealthAnalyzer::analyze_snapshot_at(&make_snapshot(None, None), Some(now_ts));
         assert!(
             clean.health_issues().is_empty(),
             "Checkpointed table without expired tombstones should have 0 issues: {:?}",
@@ -654,28 +653,91 @@ mod tests {
         );
 
         // 2. Tombstone is 3 days old (within default 7-day retention): still 0 issues!
-        let within_default = HealthAnalyzer::analyze_snapshot(&make_snapshot(None, Some(3)));
+        let within_default =
+            HealthAnalyzer::analyze_snapshot_at(&make_snapshot(None, Some(3)), Some(now_ts));
         assert_eq!(within_default.tombstones.expired_tombstones, 0);
         assert!(within_default.health_issues().is_empty());
 
         // 3. Tombstone is 10 days old (exceeds default 7-day retention): flags VACUUM issue!
-        let expired_default = HealthAnalyzer::analyze_snapshot(&make_snapshot(None, Some(10)));
+        let expired_default =
+            HealthAnalyzer::analyze_snapshot_at(&make_snapshot(None, Some(10)), Some(now_ts));
         assert_eq!(expired_default.tombstones.expired_tombstones, 1);
         assert_eq!(expired_default.health_issues().len(), 1);
         assert!(expired_default.health_issues()[0].contains("expired tombstones"));
 
         // 4. Same 10-day-old tombstone, but custom `interval 30 days` retention: 0 issues!
-        let custom_long =
-            HealthAnalyzer::analyze_snapshot(&make_snapshot(Some("interval 30 days"), Some(10)));
+        let custom_long = HealthAnalyzer::analyze_snapshot_at(
+            &make_snapshot(Some("interval 30 days"), Some(10)),
+            Some(now_ts),
+        );
         assert_eq!(custom_long.tombstones.expired_tombstones, 0);
         assert_eq!(custom_long.tombstones.retention_duration_ms, 30 * day_ms);
         assert!(custom_long.health_issues().is_empty());
 
         // 5. 2-day-old tombstone with short `interval 24 hours` retention: flags VACUUM issue!
-        let custom_short =
-            HealthAnalyzer::analyze_snapshot(&make_snapshot(Some("interval 24 hours"), Some(2)));
+        let custom_short = HealthAnalyzer::analyze_snapshot_at(
+            &make_snapshot(Some("interval 24 hours"), Some(2)),
+            Some(now_ts),
+        );
         assert_eq!(custom_short.tombstones.expired_tombstones, 1);
         assert_eq!(custom_short.tombstones.retention_duration_ms, day_ms);
         assert_eq!(custom_short.health_issues().len(), 1);
+    }
+
+    #[test]
+    fn test_idle_table_tombstones_expire_against_wall_clock_now() {
+        let day_ms: i64 = 24 * 60 * 60 * 1000;
+        let thirty_days_ago = chrono::Utc::now().timestamp_millis() - 30 * day_ms;
+
+        // Table was last modified 30 days ago, in the same commit that deleted a file.
+        // Previously `reference_ts` was anchored to `last_modified_timestamp`, so
+        // `ref_ts - del_ts == 0` and expired tombstones falsely reported 0.
+        let snapshot = SnapshotLog {
+            target_version: 1,
+            checkpoint_version: None,
+            checkpoint_actions: Vec::new(),
+            commits: vec![CommitEntry {
+                version: 1,
+                path: "00000000000000000001.json".to_string(),
+                actions: vec![
+                    Action::Remove(RemoveAction {
+                        path: "deleted_30d_ago.parquet".to_string(),
+                        deletion_timestamp: Some(thirty_days_ago),
+                        data_change: true,
+                        extended_file_metadata: Some(true),
+                        size: Some(50_000_000),
+                        partition_values: None,
+                        tags: None,
+                        deletion_vector: None,
+                    }),
+                    Action::CommitInfo(CommitInfoAction {
+                        timestamp: thirty_days_ago,
+                        operation: "DELETE".to_string(),
+                        operation_parameters: HashMap::new(),
+                        notebook_info: None,
+                        job: None,
+                        cluster_id: None,
+                        user_id: None,
+                        user_name: None,
+                        operation_metrics: None,
+                        engine_info: None,
+                        is_blind_append: None,
+                        txn_id: None,
+                    }),
+                ],
+            }],
+            warnings: Vec::new(),
+            files_read: 1,
+        };
+
+        let stats = HealthAnalyzer::analyze_snapshot(&snapshot);
+        assert_eq!(stats.tombstones.active_tombstones, 1);
+        assert_eq!(stats.tombstones.expired_tombstones, 1);
+        assert_eq!(stats.tombstones.expired_reclaimable_bytes, 50_000_000);
+
+        // With `--as-of` pinned to the commit timestamp, the tombstone is not yet expired.
+        let historical = HealthAnalyzer::analyze_snapshot_at(&snapshot, Some(thirty_days_ago));
+        assert_eq!(historical.tombstones.expired_tombstones, 0);
+        assert_eq!(historical.tombstones.expired_reclaimable_bytes, 0);
     }
 }

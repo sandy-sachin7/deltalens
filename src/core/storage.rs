@@ -75,6 +75,18 @@ pub trait StorageBackend: Send + Sync {
     /// Check whether a file or directory path exists.
     fn exists(&self, path: &str) -> Result<bool, DeltaLensError>;
 
+    /// Check whether a single object/file exists without falling back to
+    /// directory listing. On cloud stores this issues a single `HEAD` request.
+    fn head_exists(&self, path: &str) -> Result<bool, DeltaLensError> {
+        self.exists(path)
+    }
+
+    /// Whether this backend benefits from exact-key `HEAD` probing to avoid
+    /// cloud `ListObjects` calls (true for cloud object stores, false for local disk).
+    fn supports_exact_key_probe(&self) -> bool {
+        false
+    }
+
     /// Check whether a path exists and is a directory (or non-empty object prefix).
     fn is_dir(&self, path: &str) -> Result<bool, DeltaLensError> {
         self.exists(path)
@@ -959,37 +971,48 @@ impl StorageBackend for ObjectStoreBackend {
         };
         let offset = ObjectStorePath::from(offset_key);
 
-        let rt = tokio_runtime()?;
-        let metas: Vec<object_store::ObjectMeta> = rt
-            .block_on(async {
-                self.client
-                    .list_with_offset(prefix_opt.as_ref(), &offset)
-                    .try_collect()
-                    .await
-            })
-            .map_err(|e| Self::map_store_error("list", dir_path, e))?;
-
         let immediate_prefix = if dir_prefix.is_empty() {
             String::new()
         } else {
             format!("{dir_prefix}/")
         };
+        let stop_after_digits = clean_offset
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_digit());
 
-        let entries = metas
-            .into_iter()
-            .filter_map(|meta| {
-                let loc = meta.location.as_ref();
-                let rel = if immediate_prefix.is_empty() {
-                    loc
-                } else {
-                    loc.strip_prefix(&immediate_prefix)?
-                };
-                if rel.is_empty() || rel.contains('/') {
-                    return None;
+        let rt = tokio_runtime()?;
+        let entries: Vec<String> = rt
+            .block_on(async {
+                let mut stream = self.client.list_with_offset(prefix_opt.as_ref(), &offset);
+                let mut out = Vec::new();
+                while let Some(meta) = stream.try_next().await? {
+                    let loc = meta.location.as_ref();
+                    let rel = if immediate_prefix.is_empty() {
+                        loc
+                    } else {
+                        match loc.strip_prefix(&immediate_prefix) {
+                            Some(r) => r,
+                            None => continue,
+                        }
+                    };
+                    if rel.is_empty() {
+                        continue;
+                    }
+                    // Cloud object stores return keys in UTF-8 lexicographical order.
+                    // Once we pass numeric commit/checkpoint entries ('0'..'9') and hit
+                    // '_' (e.g. `_sidecars/`, `_staged_commits/`), stop paginating.
+                    if stop_after_digits && rel.as_bytes()[0] > b'9' {
+                        break;
+                    }
+                    if rel.contains('/') {
+                        continue;
+                    }
+                    out.push(format!("{}://{}/{}", self.scheme, self.bucket, loc));
                 }
-                Some(format!("{}://{}/{}", self.scheme, self.bucket, loc))
+                Ok::<Vec<String>, object_store::Error>(out)
             })
-            .collect();
+            .map_err(|e| Self::map_store_error("list", dir_path, e))?;
 
         Ok(Some(entries))
     }
@@ -1062,6 +1085,26 @@ impl StorageBackend for ObjectStoreBackend {
         })
     }
 
+    fn head_exists(&self, path: &str) -> Result<bool, DeltaLensError> {
+        let key = self.resolve_key(path)?;
+        if key.is_empty() {
+            return Ok(false);
+        }
+        let file_loc = ObjectStorePath::from(key);
+        let rt = tokio_runtime()?;
+        rt.block_on(async {
+            match self.client.head(&file_loc).await {
+                Ok(_) => Ok(true),
+                Err(object_store::Error::NotFound { .. }) => Ok(false),
+                Err(e) => Err(Self::map_store_error("check", path, e)),
+            }
+        })
+    }
+
+    fn supports_exact_key_probe(&self) -> bool {
+        true
+    }
+
     fn is_dir(&self, path: &str) -> Result<bool, DeltaLensError> {
         let key = self.resolve_key(path)?;
         let prefix_opt = if key.is_empty() {
@@ -1073,10 +1116,14 @@ impl StorageBackend for ObjectStoreBackend {
             )))
         };
         let rt = tokio_runtime()?;
-        let list = rt
-            .block_on(async { self.client.list_with_delimiter(prefix_opt.as_ref()).await })
-            .map_err(|e| Self::map_store_error("check directory", path, e))?;
-        Ok(!list.objects.is_empty() || !list.common_prefixes.is_empty())
+        rt.block_on(async {
+            let mut stream = self.client.list(prefix_opt.as_ref());
+            match stream.try_next().await {
+                Ok(Some(_)) => Ok(true),
+                Ok(None) => Ok(false),
+                Err(e) => Err(Self::map_store_error("check directory", path, e)),
+            }
+        })
     }
 
     fn root_display(&self) -> &str {

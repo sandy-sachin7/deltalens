@@ -100,7 +100,14 @@ impl DeltaLogReader {
     pub fn new(storage: Box<dyn StorageBackend>, table_root: &str) -> Result<Self, DeltaLensError> {
         let log_subpath = "_delta_log".to_string();
 
-        if !storage.is_dir(&log_subpath)? {
+        let is_delta_table = if storage.supports_exact_key_probe() {
+            storage.head_exists(&format!("{log_subpath}/_last_checkpoint"))?
+                || storage.head_exists(&format!("{log_subpath}/00000000000000000000.json"))?
+                || storage.is_dir(&log_subpath)?
+        } else {
+            storage.is_dir(&log_subpath)?
+        };
+        if !is_delta_table {
             return Err(DeltaLensError::NotADeltaTable(table_root.to_string()));
         }
 
@@ -144,7 +151,8 @@ impl DeltaLogReader {
     /// - `_last_checkpoint` is stale/incomplete (no valid complete checkpoint found).
     fn try_snapshot_inventory(
         &self,
-        target_version: Option<u64>,
+        min_target: Option<u64>,
+        max_target: Option<u64>,
     ) -> Result<Option<LogInventory>, DeltaLensError> {
         if self.inventory_cache.get().is_some() {
             return Ok(None);
@@ -161,9 +169,17 @@ impl DeltaLogReader {
         if hint_v == 0 {
             return Ok(None);
         }
-        if let Some(target) = target_version {
+        if let Some(target) = min_target {
             if target < hint_v {
                 return Ok(None);
+            }
+        }
+
+        if self.storage.supports_exact_key_probe() {
+            if let Some(exact_inv) =
+                self.try_exact_key_snapshot_inventory(&last_ckpt, max_target)?
+            {
+                return Ok(Some(exact_inv));
             }
         }
 
@@ -181,7 +197,7 @@ impl DeltaLogReader {
         let Some(max_v) = partial_inv.max_version() else {
             return Ok(None);
         };
-        let check_bound = target_version.map_or(max_v, |t| t.min(max_v));
+        let check_bound = min_target.map_or(max_v, |t| t.min(max_v));
         if partial_inv.latest_checkpoint_le(check_bound).is_none() {
             return Ok(None);
         }
@@ -213,7 +229,7 @@ impl DeltaLogReader {
         &self,
         target_version: Option<u64>,
     ) -> Result<SnapshotLog, DeltaLensError> {
-        if let Some(partial_inv) = self.try_snapshot_inventory(target_version)? {
+        if let Some(partial_inv) = self.try_snapshot_inventory(target_version, target_version)? {
             return self.read_snapshot_log_from_inventory(&partial_inv, target_version);
         }
         let inv = self.inventory()?;
@@ -232,7 +248,7 @@ impl DeltaLogReader {
             return Err(DeltaLensError::InvalidVersionRange(v1, v2));
         }
 
-        if let Some(partial_inv) = self.try_snapshot_inventory(Some(v1))? {
+        if let Some(partial_inv) = self.try_snapshot_inventory(Some(v1), Some(v2))? {
             return self.read_diff_logs_from_inventory(&partial_inv, v1, v2);
         }
 
@@ -531,7 +547,178 @@ impl DeltaLogReader {
         selected.reverse();
         let (entries, warnings) = self.load_and_parse_commits(&selected)?;
         validate_effective_protocol(&[], &entries)?;
+        let has_protocol_in_window = entries
+            .iter()
+            .any(|c| c.actions.iter().any(|a| matches!(a, Action::Protocol(_))));
+        if !has_protocol_in_window {
+            if let Some(&(first_v, _)) = selected.first() {
+                if first_v > 0 {
+                    self.validate_prior_protocol(inv, first_v)?;
+                }
+            }
+        }
         Ok((entries, warnings))
+    }
+
+    /// Validate the effective Delta protocol active immediately before `before_version`
+    /// by scanning backward to the most recent `Protocol` action in prior commits or
+    /// the top-level checkpoint file (without reading `_sidecars/`).
+    fn validate_prior_protocol(
+        &self,
+        inv: &LogInventory,
+        before_version: u64,
+    ) -> Result<(), DeltaLensError> {
+        let ckpt = inv.latest_checkpoint_le(before_version.saturating_sub(1));
+        let lower_bound = ckpt.map(|(v, _)| v).unwrap_or(0);
+
+        let mut prior_records: BTreeMap<u64, String> = inv
+            .commits
+            .range(lower_bound..before_version)
+            .map(|(&v, p)| (v, p.clone()))
+            .collect();
+        for comp in &inv.compactions {
+            if comp.end_version < lower_bound || comp.start_version >= before_version {
+                continue;
+            }
+            let clamped_end = comp.end_version.min(before_version.saturating_sub(1));
+            let clamped_start = comp.start_version.max(lower_bound);
+            if let Some(uncovered_v) =
+                highest_uncovered_version(&inv.commits, clamped_start, clamped_end)
+            {
+                prior_records
+                    .entry(uncovered_v)
+                    .or_insert_with(|| comp.path.clone());
+            }
+        }
+        let prior_commits: Vec<(u64, String)> = prior_records.into_iter().collect();
+
+        // Scan backward in small batches so we stop at the latest protocol upgrade.
+        for chunk in prior_commits.rchunks(16) {
+            let (entries, _) = self.load_and_parse_commits(chunk)?;
+            let mut latest: Option<&ProtocolAction> = None;
+            for entry in &entries {
+                for action in &entry.actions {
+                    if let Action::Protocol(p) = action {
+                        latest = Some(p);
+                    }
+                }
+            }
+            if let Some(protocol) = latest {
+                return protocol.validate_reader_support();
+            }
+        }
+
+        if let Some((_, ckpt_kind)) = ckpt {
+            let (ckpt_actions, _, _) = self.read_checkpoint_top_level_only(ckpt_kind)?;
+            validate_effective_protocol(&ckpt_actions, &[])?;
+        }
+        Ok(())
+    }
+
+    /// Listing-free exact-key discovery for cloud tables with classic or multi-part
+    /// Parquet checkpoints. Uses `HEAD` requests and exponential+binary probing to
+    /// bracket HEAD without issuing `ListObjectsV2`. Returns `Ok(None)` to fall back
+    /// to `list_from_offset` for V2 UUID checkpoints or stale `_last_checkpoint` hints.
+    fn try_exact_key_snapshot_inventory(
+        &self,
+        last_ckpt: &LastCheckpoint,
+        target_version: Option<u64>,
+    ) -> Result<Option<LogInventory>, DeltaLensError> {
+        const MAX_EXACT_PROBE_GAP: u64 = 50;
+
+        let hint_v = last_ckpt.version;
+        let ckpt_kind = match last_ckpt.parts {
+            Some(parts) if parts > 0 && parts <= 8 => {
+                let mut part_paths = Vec::with_capacity(parts as usize);
+                for idx in 1..=parts {
+                    let path = format!(
+                        "{}/{:020}.checkpoint.{:010}.{:010}.parquet",
+                        self.log_subpath, hint_v, idx, parts
+                    );
+                    if !self.storage.head_exists(&path)? {
+                        return Ok(None);
+                    }
+                    part_paths.push(path);
+                }
+                CheckpointKind::MultiPartParquet {
+                    parts: part_paths,
+                    total_parts: parts,
+                }
+            }
+            Some(_) => return Ok(None),
+            None => {
+                let ckpt_path = format!("{}/{:020}.checkpoint.parquet", self.log_subpath, hint_v);
+                if !self.storage.head_exists(&ckpt_path)? {
+                    return Ok(None);
+                }
+                CheckpointKind::ClassicParquet(ckpt_path)
+            }
+        };
+
+        let commit_path = |v: u64| format!("{}/{:020}.json", self.log_subpath, v);
+
+        let max_v = match target_version {
+            Some(target) => {
+                if target == hint_v {
+                    hint_v
+                } else if target.saturating_sub(hint_v) > MAX_EXACT_PROBE_GAP {
+                    return Ok(None);
+                } else if self.storage.head_exists(&commit_path(target))? {
+                    target
+                } else {
+                    return Ok(None);
+                }
+            }
+            None => {
+                if !self.storage.head_exists(&commit_path(hint_v + 1))? {
+                    hint_v
+                } else {
+                    // Exponential probe to bracket HEAD within MAX_EXACT_PROBE_GAP.
+                    let mut lo = hint_v + 1;
+                    let mut step = 1u64;
+                    let mut hi_missing: Option<u64> = None;
+                    while lo.saturating_sub(hint_v) <= MAX_EXACT_PROBE_GAP {
+                        let probe = (lo + step).min(hint_v + MAX_EXACT_PROBE_GAP + 1);
+                        if self.storage.head_exists(&commit_path(probe))? {
+                            lo = probe;
+                            if lo > hint_v + MAX_EXACT_PROBE_GAP {
+                                // Stale `_last_checkpoint`; fall back to `list_from_offset`
+                                // to pick up any newer checkpoint or compaction files.
+                                return Ok(None);
+                            }
+                            step = step.saturating_mul(2);
+                        } else {
+                            hi_missing = Some(probe);
+                            break;
+                        }
+                    }
+                    let mut hi = match hi_missing {
+                        Some(h) => h,
+                        None => return Ok(None),
+                    };
+                    // Binary search exact HEAD in [lo, hi).
+                    while lo + 1 < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        if self.storage.head_exists(&commit_path(mid))? {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    lo
+                }
+            }
+        };
+
+        let mut inv = LogInventory {
+            last_checkpoint_hint: Some(hint_v),
+            ..Default::default()
+        };
+        inv.checkpoints.insert(hint_v, ckpt_kind);
+        for v in (hint_v + 1)..=max_v {
+            inv.commits.insert(v, commit_path(v));
+        }
+        Ok(Some(inv))
     }
 
     fn read_contiguous_range(
@@ -602,6 +789,39 @@ impl DeltaLogReader {
         &self,
         kind: &CheckpointKind,
     ) -> Result<(Vec<Action>, Vec<ParseWarning>, usize), DeltaLensError> {
+        let (mut actions, mut warnings, mut files_read) =
+            self.read_checkpoint_top_level_only(kind)?;
+
+        // Resolve V2 checkpoint sidecar files below `_delta_log/_sidecars/`.
+        let sidecar_paths: Vec<String> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Sidecar(sidecar) => Some(sidecar.path.as_str()),
+                _ => None,
+            })
+            .map(|path| sidecar_storage_path(&self.log_subpath, path))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        if !sidecar_paths.is_empty() {
+            let sidecar_blobs = self.storage.read_many(&sidecar_paths)?;
+            files_read += sidecar_blobs.len();
+            let parsed_sidecars: Result<Vec<_>, DeltaLensError> = sidecar_blobs
+                .par_iter()
+                .map(|(path, bytes)| parse_parquet_checkpoint(bytes, path))
+                .collect();
+            for pr in parsed_sidecars? {
+                actions.extend(pr.actions);
+                warnings.extend(pr.warnings);
+            }
+        }
+
+        Ok((actions, warnings, files_read))
+    }
+
+    fn read_checkpoint_top_level_only(
+        &self,
+        kind: &CheckpointKind,
+    ) -> Result<(Vec<Action>, Vec<ParseWarning>, usize), DeltaLensError> {
         let mut actions = Vec::new();
         let mut warnings = Vec::new();
         let mut files_read = 0usize;
@@ -632,29 +852,6 @@ impl DeltaLogReader {
                 let parsed = CommitParser::parse_bytes_with_warnings(&bytes, path)?;
                 actions.extend(parsed.actions);
                 warnings.extend(parsed.warnings);
-            }
-        }
-
-        // Resolve V2 checkpoint sidecar files below `_delta_log/_sidecars/`.
-        let sidecar_paths: Vec<String> = actions
-            .iter()
-            .filter_map(|action| match action {
-                Action::Sidecar(sidecar) => Some(sidecar.path.as_str()),
-                _ => None,
-            })
-            .map(|path| sidecar_storage_path(&self.log_subpath, path))
-            .collect::<Result<Vec<_>, _>>()?;
-
-        if !sidecar_paths.is_empty() {
-            let sidecar_blobs = self.storage.read_many(&sidecar_paths)?;
-            files_read += sidecar_blobs.len();
-            let parsed_sidecars: Result<Vec<_>, DeltaLensError> = sidecar_blobs
-                .par_iter()
-                .map(|(path, bytes)| parse_parquet_checkpoint(bytes, path))
-                .collect();
-            for pr in parsed_sidecars? {
-                actions.extend(pr.actions);
-                warnings.extend(pr.warnings);
             }
         }
 
@@ -1690,5 +1887,143 @@ mod tests {
         assert_eq!(stale_snap.checkpoint_version, Some(15));
         assert_eq!(offset_calls_stale.load(Ordering::SeqCst), 1);
         assert_eq!(full_calls_stale.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_read_last_n_validates_prior_unsupported_protocol() {
+        let dir = TempDir::new().unwrap();
+        let log_dir = dir.path().join("_delta_log");
+        std::fs::create_dir_all(&log_dir).unwrap();
+
+        // v0 enables an unsupported reader feature (`catalogManaged`).
+        make_commit(
+            &log_dir,
+            0,
+            r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["catalogManaged"],"writerFeatures":["catalogManaged"]}}
+{"metaData":{"id":"t","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[]}","partitionColumns":[],"configuration":{}}}"#,
+        );
+        for v in 1..=5 {
+            make_commit(
+                &log_dir,
+                v,
+                &format!(
+                    r#"{{"commitInfo":{{"timestamp":{},"operation":"WRITE","operationParameters":{{}}}}}}"#,
+                    1_700_000_000_000i64 + (v as i64) * 1000
+                ),
+            );
+        }
+
+        let root = dir.path().to_str().unwrap();
+        let reader =
+            DeltaLogReader::new(Box::new(LocalStorage::new(root.to_string())), root).unwrap();
+        let err = reader.read_last_with_warnings(2).unwrap_err();
+        assert!(
+            matches!(err, DeltaLensError::UnsupportedProtocol(_)),
+            "Expected UnsupportedProtocol error on lineage --last 2, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_exact_key_probe_reads_cloud_snapshot_with_zero_list_calls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingExactProbeStorage {
+            inner: LocalStorage,
+            list_calls: Arc<AtomicUsize>,
+            offset_calls: Arc<AtomicUsize>,
+            is_dir_calls: Arc<AtomicUsize>,
+        }
+
+        impl StorageBackend for CountingExactProbeStorage {
+            fn list(&self, dir_path: &str) -> Result<Vec<String>, DeltaLensError> {
+                self.list_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.list(dir_path)
+            }
+            fn list_from_offset(
+                &self,
+                dir_path: &str,
+                start_after_name: &str,
+            ) -> Result<Option<Vec<String>>, DeltaLensError> {
+                self.offset_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.list_from_offset(dir_path, start_after_name)
+            }
+            fn read(&self, file_path: &str) -> Result<Vec<u8>, DeltaLensError> {
+                self.inner.read(file_path)
+            }
+            fn exists(&self, path: &str) -> Result<bool, DeltaLensError> {
+                self.inner.exists(path)
+            }
+            fn head_exists(&self, path: &str) -> Result<bool, DeltaLensError> {
+                self.inner.exists(path)
+            }
+            fn supports_exact_key_probe(&self) -> bool {
+                true
+            }
+            fn is_dir(&self, path: &str) -> Result<bool, DeltaLensError> {
+                self.is_dir_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.is_dir(path)
+            }
+            fn root_display(&self) -> &str {
+                self.inner.root_display()
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let log_dir = dir.path().join("_delta_log");
+        std::fs::create_dir_all(&log_dir).unwrap();
+
+        make_commit(
+            &log_dir,
+            0,
+            r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}
+{"metaData":{"id":"t","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[]}","partitionColumns":[],"configuration":{}}}"#,
+        );
+        // Write a valid classic Parquet checkpoint at v10 + _last_checkpoint + commits 11..=14.
+        write_parquet_add_file(
+            &log_dir.join("00000000000000000010.checkpoint.parquet"),
+            "ckpt.parquet",
+            2048,
+        );
+        std::fs::write(
+            log_dir.join("_last_checkpoint"),
+            r#"{"version":10,"size":2}"#,
+        )
+        .unwrap();
+        for v in 11..=14 {
+            make_commit(
+                &log_dir,
+                v,
+                &format!(
+                    r#"{{"add":{{"path":"f{v}.parquet","size":1024,"modificationTime":1700000000000,"dataChange":true,"partitionValues":{{}}}}}}"#
+                ),
+            );
+        }
+
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let offset_calls = Arc::new(AtomicUsize::new(0));
+        let is_dir_calls = Arc::new(AtomicUsize::new(0));
+        let root = dir.path().to_str().unwrap();
+        let storage = CountingExactProbeStorage {
+            inner: LocalStorage::new(root.to_string()),
+            list_calls: Arc::clone(&list_calls),
+            offset_calls: Arc::clone(&offset_calls),
+            is_dir_calls: Arc::clone(&is_dir_calls),
+        };
+
+        let reader = DeltaLogReader::new(Box::new(storage), root).unwrap();
+        let snap = reader.read_snapshot_log(None).unwrap();
+        assert_eq!(snap.target_version, 14);
+        assert_eq!(snap.checkpoint_version, Some(10));
+        assert_eq!(snap.commits.len(), 4);
+        assert_eq!(is_dir_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(list_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(offset_calls.load(Ordering::SeqCst), 0);
+
+        // Also verify `read_diff_logs(11, 14)` succeeds with zero list calls!
+        let (diff_v1, diff_after, _) = reader.read_diff_logs(11, 14).unwrap();
+        assert_eq!(diff_v1.target_version, 11);
+        assert_eq!(diff_after.len(), 3); // 12, 13, 14
+        assert_eq!(list_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(offset_calls.load(Ordering::SeqCst), 0);
     }
 }

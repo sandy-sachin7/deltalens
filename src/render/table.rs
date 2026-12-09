@@ -372,6 +372,24 @@ impl TableRenderer {
                 stats.tombstones.active_tombstones,
                 format_bytes(stats.tombstones.reclaimable_bytes)
             );
+            if stats.tombstones.expired_tombstones > 0 {
+                let retention_ms = stats.tombstones.retention_duration_ms.max(0);
+                let retention_hours = retention_ms / (60 * 60 * 1000);
+                let retention_label = if retention_hours >= 24 && retention_hours % 24 == 0 {
+                    format!("{}d", retention_hours / 24)
+                } else if retention_hours >= 1 {
+                    format!("{}h", retention_hours)
+                } else {
+                    let retention_mins = (retention_ms / (60 * 1000)).max(1);
+                    format!("{}m", retention_mins)
+                };
+                s.push_str(&format!(
+                    ", {} expired ({}, >{} retention)",
+                    stats.tombstones.expired_tombstones,
+                    format_bytes(stats.tombstones.expired_reclaimable_bytes),
+                    retention_label
+                ));
+            }
             if let Some(oldest) = stats.tombstones.oldest_tombstone_timestamp {
                 s.push_str(&format!(
                     ", oldest {}",
