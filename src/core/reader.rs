@@ -498,13 +498,14 @@ impl DeltaLogReader {
         Ok(entries)
     }
 
-    /// Scan commits backward from HEAD in batches of 32, stopping early once
-    /// `max_matches` matching commits are found OR once a batch falls older than
-    /// `since_ms - 24h` (clock-skew safety margin for non-monotonic Delta timestamps).
-    /// Avoids downloading v0..HEAD history for filtered `lineage` and `audit` queries.
+    /// Scan commits backward from HEAD in batches of 32, stopping early only once
+    /// `max_matches` matching commits are found. Does not stop early on commit
+    /// timestamps because Delta commit timestamps are not guaranteed monotonic and
+    /// can have >24h clock skew.
+    /// Avoids downloading v0..HEAD history for `max_matches`-bounded `lineage` queries.
     pub fn read_backward_filtered<F>(
         &self,
-        since_ms: Option<i64>,
+        _since_ms: Option<i64>,
         max_matches: Option<usize>,
         mut matches_commit: F,
     ) -> Result<(Vec<CommitEntry>, Vec<ParseWarning>), DeltaLensError>
@@ -512,7 +513,6 @@ impl DeltaLogReader {
         F: FnMut(&CommitEntry) -> bool,
     {
         const BATCH_SIZE: usize = 32;
-        const SKEW_MARGIN_MS: i64 = 24 * 60 * 60 * 1000;
 
         let inv = self.inventory()?;
         let mut records: BTreeMap<u64, String> = inv
@@ -556,8 +556,6 @@ impl DeltaLogReader {
                 earliest_scanned_v = Some(first.version);
             }
 
-            let mut any_within_since = false;
-            let mut any_timestamp = false;
             for entry in entries.iter().rev() {
                 if entry
                     .actions
@@ -569,47 +567,11 @@ impl DeltaLogReader {
                 if matches_commit(entry) {
                     matched_count += 1;
                 }
-                if let Some(since) = since_ms {
-                    // Prioritize CommitInfo.timestamp; fall back to max action timestamp
-                    // so older Add.modificationTime (e.g. CLONE/RESTORE) never triggers early stop.
-                    let ts = entry
-                        .actions
-                        .iter()
-                        .find_map(|a| match a {
-                            Action::CommitInfo(ci) if ci.timestamp > 0 => Some(ci.timestamp),
-                            _ => None,
-                        })
-                        .or_else(|| {
-                            entry
-                                .actions
-                                .iter()
-                                .filter_map(|a| match a {
-                                    Action::Add(add) if add.modification_time > 0 => {
-                                        Some(add.modification_time)
-                                    }
-                                    Action::Remove(rem) => {
-                                        rem.deletion_timestamp.filter(|&t| t > 0)
-                                    }
-                                    Action::MetaData(md) => md.created_time.filter(|&t| t > 0),
-                                    _ => None,
-                                })
-                                .max()
-                        });
-                    if let Some(t) = ts {
-                        any_timestamp = true;
-                        if t >= since.saturating_sub(SKEW_MARGIN_MS) {
-                            any_within_since = true;
-                        }
-                    }
-                }
             }
 
             collected_batches.push(entries);
 
             if max_matches.is_some_and(|m| matched_count >= m) {
-                break;
-            }
-            if since_ms.is_some() && any_timestamp && !any_within_since {
                 break;
             }
         }
@@ -756,6 +718,16 @@ impl DeltaLogReader {
         const MAX_EXACT_PROBE_GAP: u64 = 50;
 
         let hint_v = last_ckpt.version;
+        let Some(next_v) = hint_v.checked_add(1) else {
+            return Ok(None);
+        };
+        let Some(max_probe_v) = hint_v.checked_add(MAX_EXACT_PROBE_GAP) else {
+            return Ok(None);
+        };
+        let Some(probe_sentinel) = max_probe_v.checked_add(1) else {
+            return Ok(None);
+        };
+
         let ckpt_kind = match last_ckpt.parts {
             Some(parts) if parts > 0 && parts <= 8 => {
                 let mut part_paths = Vec::with_capacity(parts as usize);
@@ -799,18 +771,22 @@ impl DeltaLogReader {
                 }
             }
             None => {
-                if !self.storage.head_exists(&commit_path(hint_v + 1))? {
-                    hint_v
+                if !self.storage.head_exists(&commit_path(next_v))? {
+                    // Cannot rule out `.compacted.json` files or newer checkpoints via a
+                    // single HEAD probe; fall back to `list_from_offset`.
+                    return Ok(None);
                 } else {
                     // Exponential probe to bracket HEAD within MAX_EXACT_PROBE_GAP.
-                    let mut lo = hint_v + 1;
+                    let mut lo = next_v;
                     let mut step = 1u64;
                     let mut hi_missing: Option<u64> = None;
                     while lo.saturating_sub(hint_v) <= MAX_EXACT_PROBE_GAP {
-                        let probe = (lo + step).min(hint_v + MAX_EXACT_PROBE_GAP + 1);
+                        let probe = lo
+                            .checked_add(step)
+                            .map_or(probe_sentinel, |p| p.min(probe_sentinel));
                         if self.storage.head_exists(&commit_path(probe))? {
                             lo = probe;
-                            if lo > hint_v + MAX_EXACT_PROBE_GAP {
+                            if lo > max_probe_v {
                                 // Stale `_last_checkpoint`; fall back to `list_from_offset`
                                 // to pick up any newer checkpoint or compaction files.
                                 return Ok(None);
@@ -844,7 +820,7 @@ impl DeltaLogReader {
             ..Default::default()
         };
         inv.checkpoints.insert(hint_v, ckpt_kind);
-        for v in (hint_v + 1)..=max_v {
+        for v in next_v..=max_v {
             inv.commits.insert(v, commit_path(v));
         }
         Ok(Some(inv))
@@ -2203,11 +2179,216 @@ mod tests {
         assert_eq!(entries.first().unwrap().version, 49);
         assert_eq!(entries.last().unwrap().version, 80);
 
-        // Requesting since day 75 scans batch 1 (49..=80, containing day 75+) and batch 2
-        // (17..=48, all < day 74), then stops early without reading commits 0..=16.
+        // Requesting `since` without `max_matches` must NOT stop early based on timestamps,
+        // because Delta commit timestamps are not guaranteed monotonic.
         let (since_entries, _) = reader
             .read_backward_filtered(Some(base_ts + 75 * day_ms), None, |_| true)
             .unwrap();
-        assert_eq!(since_entries.len(), 64);
+        assert_eq!(since_entries.len(), 81);
+    }
+
+    #[test]
+    fn test_read_backward_filtered_finds_clock_skewed_commit_beyond_24h() {
+        let dir = TempDir::new().unwrap();
+        let log_dir = dir.path().join("_delta_log");
+        std::fs::create_dir_all(&log_dir).unwrap();
+
+        let base_ts: i64 = 1_700_000_000_000;
+        let day_ms: i64 = 24 * 60 * 60 * 1000;
+        make_commit(
+            &log_dir,
+            0,
+            r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}
+{"metaData":{"id":"t","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[]}","partitionColumns":[],"configuration":{}}}"#,
+        );
+        // Versions 1..=80 have monotonic daily timestamps, except version 5 which has a
+        // clock-skewed timestamp far ahead (within the `since` window) while versions 17..=48
+        // are all >24h earlier than `since`.
+        for v in 1..=80u64 {
+            let ts = if v == 5 {
+                base_ts + 80 * day_ms
+            } else {
+                base_ts + (v as i64) * day_ms
+            };
+            make_commit(
+                &log_dir,
+                v,
+                &format!(
+                    r#"{{"commitInfo":{{"timestamp":{ts},"operation":"WRITE","operationParameters":{{}}}}}}"#
+                ),
+            );
+        }
+
+        let root = dir.path().to_str().unwrap();
+        let reader =
+            DeltaLogReader::new(Box::new(LocalStorage::new(root.to_string())), root).unwrap();
+
+        let since_ts = base_ts + 75 * day_ms;
+        let (entries, _) = reader
+            .read_backward_filtered(Some(since_ts), None, |_| true)
+            .unwrap();
+        let versions: Vec<u64> = entries.iter().map(|e| e.version).collect();
+        assert!(
+            versions.contains(&5),
+            "clock-skewed commit v5 must not be skipped by timestamp early-stop"
+        );
+    }
+
+    #[test]
+    fn test_exact_key_probe_falls_back_when_compacted_json_follows_checkpoint() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ExactProbeFallbackStorage {
+            inner: LocalStorage,
+            offset_calls: Arc<AtomicUsize>,
+        }
+
+        impl StorageBackend for ExactProbeFallbackStorage {
+            fn list(&self, dir_path: &str) -> Result<Vec<String>, DeltaLensError> {
+                self.inner.list(dir_path)
+            }
+            fn list_from_offset(
+                &self,
+                dir_path: &str,
+                start_after_name: &str,
+            ) -> Result<Option<Vec<String>>, DeltaLensError> {
+                self.offset_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.list_from_offset(dir_path, start_after_name)
+            }
+            fn read(&self, file_path: &str) -> Result<Vec<u8>, DeltaLensError> {
+                self.inner.read(file_path)
+            }
+            fn exists(&self, path: &str) -> Result<bool, DeltaLensError> {
+                self.inner.exists(path)
+            }
+            fn head_exists(&self, path: &str) -> Result<bool, DeltaLensError> {
+                self.inner.exists(path)
+            }
+            fn supports_exact_key_probe(&self) -> bool {
+                true
+            }
+            fn is_dir(&self, path: &str) -> Result<bool, DeltaLensError> {
+                self.inner.is_dir(path)
+            }
+            fn root_display(&self) -> &str {
+                self.inner.root_display()
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let log_dir = dir.path().join("_delta_log");
+        std::fs::create_dir_all(&log_dir).unwrap();
+
+        make_commit(
+            &log_dir,
+            0,
+            r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}
+{"metaData":{"id":"t","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[]}","partitionColumns":[],"configuration":{}}}"#,
+        );
+        write_parquet_add_file(
+            &log_dir.join("00000000000000000010.checkpoint.parquet"),
+            "ckpt.parquet",
+            2048,
+        );
+        std::fs::write(
+            log_dir.join("_last_checkpoint"),
+            r#"{"version":10,"size":2}"#,
+        )
+        .unwrap();
+        // No individual `00000000000000000011.json`; only a compacted file covering 11..=13.
+        std::fs::write(
+            log_dir.join("00000000000000000011.00000000000000000013.compacted.json"),
+            r#"{"add":{"path":"compacted.parquet","size":4096,"modificationTime":1700000000000,"dataChange":true,"partitionValues":{}}}"#,
+        )
+        .unwrap();
+
+        let offset_calls = Arc::new(AtomicUsize::new(0));
+        let root = dir.path().to_str().unwrap();
+        let storage = ExactProbeFallbackStorage {
+            inner: LocalStorage::new(root.to_string()),
+            offset_calls: Arc::clone(&offset_calls),
+        };
+        let reader = DeltaLogReader::new(Box::new(storage), root).unwrap();
+
+        let snap = reader.read_snapshot_log(None).unwrap();
+        assert_eq!(snap.target_version, 13);
+        assert_eq!(snap.checkpoint_version, Some(10));
+        assert!(
+            offset_calls.load(Ordering::SeqCst) >= 1,
+            "exact-key probe must fall back to listing when next .json is missing"
+        );
+    }
+
+    #[test]
+    fn test_exact_key_probe_handles_u64_max_checkpoint_without_overflow() {
+        struct ExactProbeStorage(LocalStorage);
+
+        impl StorageBackend for ExactProbeStorage {
+            fn list(&self, dir_path: &str) -> Result<Vec<String>, DeltaLensError> {
+                self.0.list(dir_path)
+            }
+            fn list_from_offset(
+                &self,
+                dir_path: &str,
+                start_after_name: &str,
+            ) -> Result<Option<Vec<String>>, DeltaLensError> {
+                self.0.list_from_offset(dir_path, start_after_name)
+            }
+            fn read(&self, file_path: &str) -> Result<Vec<u8>, DeltaLensError> {
+                self.0.read(file_path)
+            }
+            fn exists(&self, path: &str) -> Result<bool, DeltaLensError> {
+                self.0.exists(path)
+            }
+            fn head_exists(&self, path: &str) -> Result<bool, DeltaLensError> {
+                self.0.exists(path)
+            }
+            fn supports_exact_key_probe(&self) -> bool {
+                true
+            }
+            fn is_dir(&self, path: &str) -> Result<bool, DeltaLensError> {
+                self.0.is_dir(path)
+            }
+            fn root_display(&self) -> &str {
+                self.0.root_display()
+            }
+        }
+
+        for bad_version in [u64::MAX, u64::MAX - 1] {
+            let dir = TempDir::new().unwrap();
+            let log_dir = dir.path().join("_delta_log");
+            std::fs::create_dir_all(&log_dir).unwrap();
+
+            make_commit(
+                &log_dir,
+                0,
+                r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}
+{"metaData":{"id":"t","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[]}","partitionColumns":[],"configuration":{}}}"#,
+            );
+            std::fs::write(
+                log_dir.join("_last_checkpoint"),
+                format!(r#"{{"version":{bad_version},"size":1}}"#),
+            )
+            .unwrap();
+
+            let root = dir.path().to_str().unwrap();
+            let reader = DeltaLogReader::new(
+                Box::new(ExactProbeStorage(LocalStorage::new(root.to_string()))),
+                root,
+            )
+            .unwrap();
+            let last_ckpt = LastCheckpoint::parse_bytes(
+                format!(r#"{{"version":{bad_version},"size":1}}"#).as_bytes(),
+            )
+            .unwrap();
+            let result = reader
+                .try_exact_key_snapshot_inventory(&last_ckpt, None)
+                .expect("overflowing checkpoint version must return Ok(None), not panic");
+            assert!(result.is_none());
+
+            // End-to-end snapshot read must also fall back cleanly without panicking.
+            let snap = reader.read_snapshot_log(None).unwrap();
+            assert_eq!(snap.target_version, 0);
+        }
     }
 }

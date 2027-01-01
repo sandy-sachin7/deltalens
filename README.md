@@ -198,7 +198,7 @@ flowchart LR
 
 | Command | What it does | Key flags |
 | :--- | :--- | :--- |
-| `inspect <path>` | Table health, file skew, tombstones, DVs, checkpoints, clustering & protocol | `--version <n>`, `--fail-on-issues` |
+| `inspect <path>` | Table health, file skew, tombstones, DVs, checkpoints, clustering & protocol | `--version <n>`, `--as-of <ts>`, `--small-file-mb <n>`, `--max-small-file-pct <pct>`, `--max-skew <score>`, `--fail-on-issues` |
 | `diff <path>` | Logical & physical file deltas, partition diffs, recursive schema diffs | `--v1 <n> --v2 <n>`, `--schema-only`, `--files-only`, `--fail-on-breaking` |
 | `lineage <path>` | Writer attribution, row counts & operation timeline | `--last <n>`, `--since <YYYY-MM-DD>`, `--op <ops>`, `--user <u>` |
 | `audit <path>` | Compliance audit trail filterable by date range, op, and user | `--since <YYYY-MM-DD>`, `--until <YYYY-MM-DD>`, `--op <ops>`, `--user <u>` |
@@ -206,6 +206,8 @@ flowchart LR
 | `config` | Manage user settings and local opt-in telemetry | `show`, `path`, `metrics`, `set <key> <value>` |
 
 **Global flags**: `--json` (machine-readable JSON), `--plain` (ANSI-free, honors `NO_COLOR` and non-TTY stdout), `--no-header`, `-v` / `--verbose` (checkpoint discovery and parse warnings to stderr).
+
+**`inspect` tuning flags**: `--as-of <ts>` (tombstone expiration reference timestamp: `YYYY-MM-DD`, RFC3339, or epoch ms; default: now), `--small-file-mb <n>` (small-file threshold in MiB; default: `32`), `--max-small-file-pct <pct>` (max small-file percentage before flagging; default: `20.0`), `--max-skew <score>` (max file-size skew score in `[0, 1]` before flagging; default: `0.5`).
 
 **Exit codes**:
 - `0` — Success
